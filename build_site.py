@@ -26,7 +26,6 @@ import datetime as dt
 
 import pandas as pd
 
-import classify
 from classify import (seniority_from_title, min_years_experience, is_entry_accessible,
                       is_expression_of_interest, function_of, says_open_below_senior)
 
@@ -45,7 +44,6 @@ OPEN, UNCLEAR, CLOSED = "open", "unclear", "closed"
 BANDS = [OPEN, UNCLEAR, CLOSED]
 BAND_LABEL = {OPEN: "Open to early-career", UNCLEAR: "Doesn't say",
               CLOSED: "Needs more experience"}
-TECHNICAL = {"Research", "Engineering & product", "Security & IT"}
 FRONTIER = "Anthropic"
 
 esc = html.escape
@@ -410,12 +408,8 @@ def findings(a, a_all, audit_date, latest, latest_date):
     orgs = a.org.nunique()
     c = band_counts(a, "hand_label")
     p_open, p_unclear, p_closed = (pct(c[b], n) for b in BANDS)
-    n_eoi = int((a_all.native & a_all.eoi).sum())
 
     title_open = int((a.level == "entry").sum())
-    open_rows = a[a.hand_label == OPEN]
-    open_by_title = int((open_rows.level == "entry").sum())
-    open_in_text = len(open_rows) - open_by_title
     p_title = pct(title_open, n)
     p_rule = pct(int(a.open_rule.sum()), n)
 
@@ -425,38 +419,10 @@ def findings(a, a_all, audit_date, latest, latest_date):
     fn_stats = sorted(((k, pct((g.hand_label == OPEN).sum(), len(g)), len(g)) for k, g in fn
                        if len(g) >= 8), key=lambda s: -s[1])
     orgs_g = sorted(((k, g) for k, g in a.groupby("org")), key=lambda kg: (-len(kg[1]), kg[0]))
-    with_open = [(k, int((g.hand_label == OPEN).sum())) for k, g in orgs_g]
-    n_orgs_open = sum(1 for _, k in with_open if k)
-    top_open = sorted([w for w in with_open if w[1]], key=lambda w: -w[1])
-
-    tech = a[a.function.isin(TECHNICAL)]
-    nontech = a[~a.function.isin(TECHNICAL)]
-
-    # robustness under other boundaries
-    scopes = [
-        ("All AI-safety orgs (the headline)", a),
-        ("Nonprofits and government only", a[a.org_type.isin(["nonprofit", "government"])]),
-        ("Safety companies only", a[a.org_type == "company"]),
-        (f"Without {a.org.value_counts().index[0]}, the largest board",
-         a[a.org != a.org.value_counts().index[0]]),
-        ("Without sales and marketing roles", a[a.function != "Go-to-market"]),
-        ("Technical roles only", tech),
-        ("Non-technical roles only", nontech),
-    ]
-    rob_rows = []
-    for i, (name, g) in enumerate(scopes):
-        cc = band_counts(g, "hand_label")
-        m = len(g)
-        rob_rows.append((i, name, m, pct(cc[OPEN], m), pct(cc[UNCLEAR], m), pct(cc[CLOSED], m),
-                         pct(cc[OPEN] + cc[UNCLEAR], m)))
-    boundary = [r for r in rob_rows[:5] if r[2] >= 20]
-    lo, hi = min(r[3] for r in boundary), max(r[3] for r in boundary)
 
     # frontier comparison (rules on both sides, so like is compared with like)
     labs = a_all[(a_all.org == FRONTIER) & ~a_all.eoi]
     p_lab = pct(int(labs.open_rule.sum()), len(labs))
-    lab_fellows = int(labs.title.str.contains("fellow", case=False).sum())
-    lab_open = int(labs.open_rule.sum())
 
     # quotes: the clearest body-text open doors in the audit
     quote_src = [("UK AI Security Institute", "open to hires at junior"),
@@ -481,11 +447,17 @@ def findings(a, a_all, audit_date, latest, latest_date):
     live = ""
     if latest_date != audit_date:
         ln = latest[latest.native & ~latest.eoi]
-        live = (f'<div class="note"><b>Newest snapshot, {human_date(latest_date)}:</b> '
-                f'{len(ln)} vacancies at {ln.org.nunique()} orgs, of which the rules flag '
-                f'{fmt_pct(pct(int(ln.open_rule.sum()), len(ln)))} as open to early-career applicants. '
-                f'The figures below come from the last hand-checked snapshot. '
-                f'<a href="roles.html">Browse the current roles.</a></div>')
+        live = (f' The <a href="roles.html">{human_date(latest_date)[:-5]} snapshot</a> has {len(ln)} vacancies, '
+                f'{fmt_pct(pct(int(ln.open_rule.sum()), len(ln)))} open by the rules alone.')
+
+    # closed roles the rules can't place: the clearest examples, then any others
+    missed = a[(a.hand_label == CLOSED) & (a.rule_band == UNCLEAR)]
+    pinned = [("FAR.AI", "Research Scientist"), ("LawZero", "Mathematical Scientist for AI Safety Research"),
+              ("METR", "Task Development Engineer")]
+    picks = [r for o, t in pinned for r in missed[(missed.org == o) & (missed.title == t)].itertuples()]
+    picks += [r for r in missed.itertuples() if (r.org, r.title) not in pinned][:3 - len(picks)]
+    missed_html = "<br>\n".join(f"{esc(r.org)}, {esc(r.title)}: {esc(r.evidence)}" for r in picks[:3])
+    audit_file = f"data/{os.path.basename(latest_audit()[0])}"
 
     fn_rows = [(esc(k), len(g), band_counts(g, "hand_label")[OPEN],
                 band_counts(g, "hand_label")[UNCLEAR], band_counts(g, "hand_label")[CLOSED]) for k, g in fn]
@@ -494,124 +466,47 @@ def findings(a, a_all, audit_date, latest, latest_date):
     num_head = ["", "Vacancies", "Open", "Doesn't say", "Needs more"]
 
     best_fn, worst_fn = fn_stats[0], fn_stats[-1]
-    res = a[a.function == "Research"]
-    p_res = pct((res.hand_label == OPEN).sum(), len(res))
-    research_line = (f" Research, often assumed to be the hardest door, is open {fmt_pct(p_res)} of the time, "
-                     "above the overall rate, largely because several labs state plainly that they hire "
-                     "researchers at every level." if len(res) >= 8 and p_res > p_open else "")
-    lab_line = ("The AI safety organizations are, if anything, easier to get into than the lab."
-                if p_lab < p_rule else
-                "By this measure the lab is at least as open as the AI safety organizations.")
-    top_names = ", ".join(f"{k} ({v})" for k, v in top_open[:4])
-    share_top = pct(sum(v for _, v in top_open[:4]), c[OPEN])
-
-    rob_html = "".join(
-        f'<tr{" class=hl" if i == 0 else ""}><td>{esc(name)}</td><td class="n">{m}</td>'
-        f'<td class="n">{fmt_pct(po)}</td><td class="n">{fmt_pct(pu)}</td><td class="n">{fmt_pct(pc)}</td>'
-        f'<td class="n">{fmt_pct(po)}–{fmt_pct(pmax)}</td></tr>'
-        for i, name, m, po, pu, pc, pmax in rob_rows)
-
     q_html = "".join(f"<blockquote>“{esc(q)}”<cite>{esc(src)}</cite></blockquote>" for q, src in quotes)
 
     body = f"""
-<p class="kicker">Hand-checked snapshot · {human_date(audit_date)}</p>
 <h1>{esc(headline)}</h1>
-<p class="lede">We read every one of the {n} vacancies currently posted by {orgs} AI safety organizations,
-taken straight from their own hiring systems. By the postings' own words, {c[OPEN]} are open to someone with
-two years of experience or less. {c[CLOSED]} are not. The other {c[UNCLEAR]} don't say.</p>
-<p class="meta">{n_eoi} standing "expression of interest" listings are left out, since they invite
-people to register rather than fill a job. Anthropic is kept separate as a comparison.</p>
-{live}
-<div class="stats">
-  <div class="stat"><div class="v o">{fmt_pct(p_open)}</div><div class="l">open to early-career applicants</div></div>
-  <div class="stat"><div class="v">{fmt_pct(p_closed)}</div><div class="l">ask for more experience or seniority</div></div>
-  <div class="stat"><div class="v">{fmt_pct(p_unclear)}</div><div class="l">don't say either way</div></div>
-  <div class="stat"><div class="v">{orgs}</div><div class="l">organizations, each read from its own hiring system</div></div>
-</div>
+<p class="lede">Most open roles only say so in the body of the posting:</p>
+{q_html}
+<p>{n} vacancies at {orgs} orgs, read {human_date(audit_date)}: {c[OPEN]} open (intern, associate or junior
+title, 2 years or less, or a line like the ones above), {c[CLOSED]} not, {c[UNCLEAR]} don't say
+({fmt_pct(p_open + p_unclear)} if they all turned out open).{live} Closed roles the rules can miss:</p>
+<p>{missed_html}<br>
+Every label is in the <a href="{audit_file}">audit file</a>.</p>
 
 <div class="fig">
-<h3>Every square is one current vacancy</h3>
-<p class="sub">Hover a square for the role and the line in the posting that decided it.</p>
+<h3>Every vacancy, {human_date(audit_date)}</h3>
+<p class="sub">Hover a square for the role and the line that decided it.</p>
 {legend(c)}
 {waffle(a, "hand_label")}
 </div>
 
-<p>"Open" is a deliberately modest bar. It means the posting itself makes room for someone early in their
-career: an intern, associate or junior level, a stated floor of two years or less, or a plain statement
-that junior or self-taught applicants are welcome. It does not mean beginners actually get hired. If every
-"doesn't say" posting turned out to be open too, the share would reach {fmt_pct(p_open + p_unclear)}, so
-that is the ceiling. The <a href="methodology.html#audit">method page</a> gives the exact rules.</p>
+<p>Open share by kind of work: {esc(best_fn[0].lower())} {fmt_pct(best_fn[1])},
+{esc(worst_fn[0].lower())} {fmt_pct(worst_fn[1])}<br>
+Anthropic, same rules: {fmt_pct(p_lab)}</p>
 
-<h2>The way in is mostly in the small print</h2>
-<p>Only {open_by_title} of the {c[OPEN]} open roles say so in the title. The other {open_in_text} say it
-in the body of the posting, often in a single sentence:</p>
-{q_html}
-<p>So anyone skimming titles sees a much steeper cliff than the real one. That includes any analysis
-that counts title keywords, as this site did until September 2026. Titles alone flag
-{fmt_pct(p_title)} of these vacancies as early-career, against the {fmt_pct(p_open)} found by reading them.
-If you are early in your career, read the requirements, not the title.</p>
-
-<h2>Which kinds of work have a way in</h2>
 <div class="fig">
-<h3>Vacancies by kind of work</h3>
-<p class="sub">Bar length is the number of vacancies; colour is what the posting asks for.</p>
+<h3>By kind of work</h3>
 {legend()}
 {stacked_rows(fn, "hand_label")}
 {data_table(num_head, fn_rows)}
 </div>
-<p>Among the larger groups, {esc(best_fn[0].lower())} has the widest door ({fmt_pct(best_fn[1])} open) and
-{esc(worst_fn[0].lower())} the narrowest ({fmt_pct(worst_fn[1])}). Split more simply,
-{fmt_pct(pct((tech.hand_label == OPEN).sum(), len(tech)))} of technical roles are open against
-{fmt_pct(pct((nontech.hand_label == OPEN).sum(), len(nontech)))} of non-technical ones.{research_line}</p>
 
-<h2>Which organizations have a way in</h2>
 <div class="fig">
-<h3>Vacancies by organization</h3>
-<p class="sub">Every organization with at least one current vacancy.</p>
+<h3>By org</h3>
 {legend()}
 {stacked_rows(orgs_g, "hand_label", "10.5rem")}
 {data_table(num_head, org_rows)}
 </div>
-<p>{n_orgs_open} of the {orgs} organizations have at least one open role, and {fmt_pct(share_top)} of all
-open roles sit at four of them: {esc(top_names)}. The biggest boards are not the most open ones, so the field-wide
-share depends heavily on which organizations are counted. That is why the next check matters.</p>
-
-<h2>Does the finding survive a different boundary?</h2>
-<p>Which organizations count as "AI safety" is a judgment call, so here is the same measure under
-other reasonable boundaries. The last column runs from the open share to the ceiling, where every
-"doesn't say" is counted as open.</p>
-<div class="tw"><table>
-<thead><tr><th>Scope</th><th class="n">Vacancies</th><th class="n">Open</th><th class="n">Doesn't say</th>
-<th class="n">Needs more</th><th class="n">Range</th></tr></thead><tbody>{rob_html}</tbody></table></div>
-<p>Across the boundaries of the first five rows the open share stays between {fmt_pct(lo)} and {fmt_pct(hi)}.
-The finding does not hinge on one organization or one definition.</p>
-
-<h2>A frontier lab, for comparison</h2>
-<p>Anthropic's public board is far larger ({len(labs)} vacancies) and mostly not safety work, so it is kept out
-of every figure above. Measured by the same rules, since it has not been hand-checked,
-{fmt_pct(p_lab)} of its vacancies are open to early-career applicants ({lab_open} roles, {lab_fellows} of them
-Fellows Program tracks), against {fmt_pct(p_rule)} at the AI safety organizations. {lab_line}</p>
-
-<h2>What this can and cannot tell you</h2>
-<ul>
-<li><b>Postings are not the whole market.</b> Much senior hiring, and some junior hiring, happens through
-networks and never gets posted. This measures advertised demand, not where the field most needs people.</li>
-<li><b>Programs are mostly outside the frame.</b> Fellowships such as MATS, SPAR and GovAI's seasonal fellowships
-are the main early-career route into the field, and most run on their own application cycles rather than
-through a hiring system. When one appears as a posting it is counted; the rest are not.</li>
-<li><b>"Open" is what the posting permits, not who gets hired.</b> A role open to juniors may still go to
-someone senior.</li>
-<li><b>Coverage is partial.</b> {orgs} organizations with a readable hiring system are included. The
-<a href="coverage.html">coverage page</a> lists everyone considered and why each is in or out.</li>
-<li><b>One reading.</b> The labels come from one careful pass through each posting. Every label and the line
-behind it is in the <a href="data/{os.path.basename(latest_audit()[0])}">audit file</a>, so you can disagree
-with any of them.</li>
-</ul>
 """
     write("index.html", page(
         "AI Safety Hiring Snapshot",
-        f"{fmt_pct(p_open)} of current AI safety vacancies are open to early-career applicants, from {n} postings "
-        f"at {orgs} organizations, each read in full.", body, "index.html"))
+        f"{fmt_pct(p_open)} of the {n} AI safety vacancies posted on {human_date(audit_date)} were open to "
+        f"early-career applicants, each read in full.", body, "index.html"))
     return ctx
 
 
@@ -635,10 +530,8 @@ def roles_page(latest, latest_date, labels):
 
     body = f"""
 <h1>Open roles</h1>
-<p class="lede">Every vacancy posted by the {len(orgs)} AI safety organizations in the newest snapshot
-({human_date(latest_date)}). {n_open} of {n_vac} look open to early-career applicants.</p>
-<p class="meta">Each role is read by the published rules, or by hand where it was part of an audited
-snapshot (marked ✓). Links go to the organization's own posting. Roles close quickly, so check the date.</p>
+<p class="lede">{n_vac} vacancies at {len(orgs)} orgs, read {human_date(latest_date)}. {n_open} look open:
+my label where I checked it by hand (✓), the rules otherwise.</p>
 <div class="filters">
   <input type="search" id="q" placeholder="Search titles and organizations" aria-label="Search">
   <select id="fn" aria-label="Kind of work"><option value="">All kinds of work</option>{opt(fns)}</select>
@@ -692,8 +585,7 @@ def trends_page(snaps):
     dates = [r["date"] for r in rows]
     nmax = max(r["n"] for r in rows)
     ymax_n = ((nmax // 20) + 1) * 20
-    first, last = rows[0], rows[-1]
-    growth = pct(last["n"] - first["n"], first["n"])
+    first = rows[0]
     smax = max(max(r["senior"] for r in rows), max(r["entry"] for r in rows))
     ymax_s = min(100, ((int(smax) // 10) + 1) * 10)
 
@@ -707,43 +599,27 @@ def trends_page(snaps):
                        [(r["date"], r["n"], fmt_pct(r["entry"]), fmt_pct(r["senior"]),
                          r["all_orgs"], r["all_n"]) for r in rows], "Show every snapshot")
 
+    short = lambda d: human_date(d)[:-5]
+    lines = "<br>\n".join(f"{short(r['date'])}: {r['n']}, {fmt_pct(r['senior'])}, {fmt_pct(r['entry'])}"
+                          for r in [first] + rows[-3:])
     body = f"""
 <h1>Trends</h1>
-<p class="lede">A fresh snapshot is collected every Monday and kept. {len(rows)} so far, from
-{human_date(first['date'])} to {human_date(last['date'])}.</p>
-<p>The organization list has grown over time, so totals across all snapshots are not comparable. These
-charts follow a fixed panel instead: the {len(panel)} organizations read from a hiring feed in every snapshot
-({esc(", ".join(panel))}).</p>
+<p class="lede">{len(panel)} orgs in every snapshot (vacancies, senior titles, entry titles):</p>
+<p>{lines}</p>
 
 <div class="fig">
-<h3>Vacancies at the panel organizations</h3>
-<p class="sub">Concrete vacancies, standing applications excluded.</p>
+<h3>Vacancies</h3>
+<p class="sub">{esc(", ".join(panel))}</p>
 {c1}
 </div>
-<p>Posted vacancies at these organizations went from {first['n']} to {last['n']} over the period, a change of
-{growth:+.0f}%. That is a count of openings on the boards, not of hires.</p>
 
 <div class="fig">
-<h3>Title seniority over time</h3>
-<p class="sub">Share of the panel's vacancies whose title carries a senior or an entry marker.</p>
+<h3>Senior and entry titles</h3>
+<p class="sub">Titles only: Lever postings before 30 September 2026 were saved without their requirements.</p>
 {legend_line([("Senior title", "--closed"), ("Entry title", "--open")])}
 {c2}
 {table}
 </div>
-<p>Senior-titled roles went from {fmt_pct(first['senior'])} to {fmt_pct(last['senior'])} of the panel's
-vacancies, and entry-titled roles from {fmt_pct(first['entry'])} to {fmt_pct(last['entry'])}. Title markers
-understate how many roles are open to early-career applicants (see the <a href="index.html">findings</a>),
-but because they are measured the same way every week, the direction is meaningful:
-{"the boards have tilted toward senior hiring" if last['senior'] - first['senior'] >= 5 else "the seniority mix has held roughly steady" if abs(last['senior'] - first['senior']) < 5 else "the boards have tilted away from senior hiring"}.</p>
-
-<div class="note"><b>Why titles only, here.</b> The headline measure reads the whole posting, but the
-early snapshots cannot support it. Until 30 September 2026 the collector stored only the opening
-paragraph of postings from Lever boards (METR, Epoch AI, Apollo Research), so their requirements are
-missing from the archive. Title markers are unaffected, so they are the one measure that means the same
-thing in every snapshot. All snapshots are re-scored with the current rules each time the site is built.</div>
-<div class="note"><b>Organizations once read by hand are left out.</b> Until 30 September 2026 four
-organizations without a hiring feed were captured by hand, and their rows were carried forward unchanged
-between captures. They are no longer tracked, and the panel never included them.</div>
 """
     write("trends.html", page("Trends · AI Safety Hiring Snapshot",
                               "Weekly AI safety hiring snapshots, compared like for like.", body, "trends.html"))
@@ -759,9 +635,6 @@ def method_page(a, a_all, audit_date, audit_path, latest, latest_date, ctx):
     n = len(a)
     xt = pd.crosstab(a.hand_label, a.rule_band).reindex(index=BANDS, columns=BANDS, fill_value=0)
     agree = int(sum(xt.loc[b, b] for b in BANDS))
-    tp = int(xt.loc[OPEN, OPEN])
-    rule_open = int(xt[OPEN].sum())
-    hand_open = int(xt.loc[OPEN].sum())
     xt_rows = "".join(
         f"<tr><td>{BAND_LABEL[h]}</td>" + "".join(
             f'<td class="n">{"<b>" if h == r else ""}{int(xt.loc[h, r])}{"</b>" if h == r else ""}</td>'
@@ -772,133 +645,34 @@ def method_page(a, a_all, audit_date, audit_path, latest, latest_date, ctx):
         f"<td>{BAND_LABEL[r.rule_band]}</td><td class='small'>{esc(r.evidence)}</td></tr>"
         for r in dis.sort_values(["org", "title"]).itertuples())
 
-    with_years = int(a.years.notna().sum())
-    entry_markers = ", ".join(m for m in classify.ENTRY_MARKERS if m not in ("jr", "interns"))
-    senior_markers = ", ".join(m for m in classify.SENIOR_MARKERS if m not in ("sr", "staff+", "vp"))
+
+    feeds = {}
+    for o in ORGS:
+        if o["category"] != "frontier-lab":
+            feeds.setdefault(o["name"], set()).add(o["source"].capitalize())
+    by_src = {}
+    for name, srcs in feeds.items():
+        by_src.setdefault(" and ".join(sorted(srcs)), []).append(name)
+    order = ["Greenhouse", "Lever", "Ashby"]
+    feed_lines = "<br>\n".join(
+        f"{esc(k)}: {esc(', '.join(v))}"
+        for k, v in sorted(by_src.items(), key=lambda kv: (order.index(kv[0]) if kv[0] in order else 9, kv[0])))
 
     body = f"""
-<h1>Method and limits</h1>
-<p class="lede">How the data is collected and classified, how the rules were checked by hand, and what
-changed when the method was corrected.</p>
+<h1>How it works</h1>
+<p>{feed_lines}<br>
+No feed, so not counted: MATS, GovAI, Redwood Research, Apart Research, and other fellowships with their own
+applications (<a href="coverage.html">full list</a>)<br>
+Rules matched my labels on {agree} of {n}.</p>
 
-<h2>The question</h2>
-<p>What share of the jobs AI safety organizations are advertising right now could someone early in their
-career realistically apply for? "Early in their career" means two years of relevant full-time experience or
-less: a strong new graduate, or someone moving over from another field.</p>
-
-<h2>Where the data comes from</h2>
-<p>Roles are read straight from each organization's own hiring system rather than from a curated job
-board, which avoids the selection built into those boards. Every organization included publishes a
-machine-readable feed through Greenhouse, Lever or Ashby, so the whole collection runs unattended each week.
-The {human_date(audit_date)} snapshot holds {n} concrete vacancies.</p>
-<p>Organizations with no feed are left out rather than read by hand. Hand capture was tried for four of them
-(GovAI, Apart Research, Redwood Research, Palisade Research) and dropped: the rows went stale between
-captures, and leaving those organizations out moves the headline share by less than one percentage point.
-Every collection is also compared with the one before for organizations that fall to zero,
-because a hiring feed that has been switched off looks exactly like an organization that stopped hiring.
-That check caught the Center for AI Safety's move from Lever to Greenhouse in July 2026.</p>
-<p>Standing "expression of interest" and "talent community" listings are kept in the data but left out of
-every vacancy count.</p>
-
-<h2>Which organizations count</h2>
-<p>An organization is in if AI safety, security or governance is its main purpose and it has a hiring
-system we can read. That includes nonprofits, one government body (the UK AI Security Institute) and four
-safety-focused companies (Apollo Research, Goodfire, Haize Labs, Irregular). The companies sell products and
-hire sales and marketing staff accordingly, so the findings page shows every figure with and without them.
-Anthropic is tracked as a frontier-lab comparison and never mixed in. The <a href="coverage.html">coverage
-page</a> lists every organization considered, including the ones left out and why.</p>
-
-<h2>How roles are classified</h2>
-<p>Three published rules, all in <code>classify.py</code>, with a regression test for each fix in
-<code>test_classify.py</code>:</p>
-<ul>
-<li><b>Title markers.</b> Whole-word markers sort titles into <i>entry</i> ({esc(entry_markers)}, "associate",
-and fellowship programs), <i>senior</i> ({esc(senior_markers)}), or <i>unspecified</i>. A title that names two
-rungs ("Researcher / Senior Researcher") is not treated as senior-only. "Member of Technical Staff" is exempt
-from "staff", and a bare "Manager" in a function title ("Product Manager", "Office Manager") is not read as a
-rung.</li>
-<li><b>Open-door statements.</b> A short list of plain phrases in the posting body that invite below-senior
-applicants: "open to hires at junior…", "at all experience levels", "we don't require a formal background",
-"an offer at the Associate level first". Phrases that describe juniors the new hire would manage are
-deliberately excluded.</li>
-<li><b>Stated experience floor.</b> The largest "N years" requirement in the posting, since listed
-requirements are normally all required at once. The parser skips non-experience uses of "years" (visa
-residency, post-employment bans, contract lengths). {with_years} of the {n} vacancies state a number.</li>
-</ul>
-<p>A role reads as <b>open</b> if its title carries an entry marker, or (with no senior marker) its text
-states an open door or a floor of two years or less. It reads as <b>needs more experience</b> if the title is
-senior or the floor is above two years, and as <b>doesn't say</b> otherwise. Kind of work (research,
-engineering, operations and so on) comes from title keywords, with the hiring system's department as a
-fallback.</p>
-
-<h2 id="audit">Checking the rules by hand</h2>
-<p>Rules miss things, so every one of the {n} vacancies in the {human_date(audit_date)} snapshot was also read
-in full and labelled by hand, with the line that decided each label recorded next to it
-(<a href="data/{os.path.basename(audit_path)}">download the labels</a>). The labels mean:</p>
-<ul>
-<li><b>Open to early-career</b>: the posting's own text makes it reachable with two years' experience or less.</li>
-<li><b>Needs more experience</b>: a floor above two years, a senior or leadership scope, or a required PhD or
-publication record. A conditional exception ("earlier-career applicants with a standout record may apply")
-does not make a role open.</li>
-<li><b>Doesn't say</b>: the posting gives no usable signal.</li>
-</ul>
-<p>The findings page reports these hand labels. The rules are what keep the weekly figures and the
-<a href="roles.html">role list</a> up to date between audits, so it matters how well they match:</p>
-<div class="tw"><table><thead><tr><th>Hand label ↓ · Rules →</th><th class="n">Open</th><th class="n">Doesn't say</th>
+<h2 id="audit">Rules against my labels</h2>
+<p class="meta">{human_date(audit_date)}, all {n} vacancies (<a href="data/{os.path.basename(audit_path)}">labels</a>).
+Open: intern, associate or junior title, 2 years or less, or a line welcoming juniors or self-taught people.</p>
+<div class="tw"><table><thead><tr><th>Mine ↓ · Rules →</th><th class="n">Open</th><th class="n">Doesn't say</th>
 <th class="n">Needs more</th><th class="n">Total</th></tr></thead><tbody>{xt_rows}</tbody></table></div>
-<p>The rules agree with the hand labels on {agree} of {n} vacancies. Of the {rule_open} they call open,
-{tp} are open by hand; of the {hand_open} open by hand, they find {tp}. Two caveats. The open-door phrases were
-written after reading this snapshot, so this agreement is partly by construction, and the real test is the next
-audit. And the audit caught mistakes in both directions: one hand label was corrected after the rules found a
-requirement the first reading missed.</p>
-<p>The rules' main weakness is on the other side. {int(xt.loc[CLOSED, UNCLEAR])} roles they cannot place are,
-on reading, clearly closed: a required PhD, "several years" written in words, a leadership scope described
-rather than titled. So the rules overstate "doesn't say" and understate "needs more experience", while
-their count of open roles stays close. For comparison, titles alone flag {fmt_pct(ctx['p_title'])} of
-vacancies as open, about {word(round(ctx['p_open'] / ctx['p_title'])) if ctx['p_title'] else "none"} times fewer than the
-hand-checked {fmt_pct(ctx['p_open'])}.</p>
-<details class="dt"><summary>Where the rules and the hand labels disagree on "open"</summary>
-<div class="tw"><table><thead><tr><th>Organization</th><th>Role</th><th>Hand</th><th>Rules</th><th>Why</th></tr></thead>
+<details class="dt"><summary>Where we disagree on "open"</summary>
+<div class="tw"><table><thead><tr><th>Organization</th><th>Role</th><th>Mine</th><th>Rules</th><th>Why</th></tr></thead>
 <tbody>{dis_rows}</tbody></table></div></details>
-
-<h2>What to keep in mind</h2>
-<ul>
-<li><b>Postings are not need.</b> Senior and network hiring often goes unadvertised, so this undercounts senior
-demand and should not be read as where the field most needs people.</li>
-<li><b>Fellowships are the main way in, and mostly invisible here.</b> MATS, SPAR, GovAI's seasonal fellowships
-and similar programs recruit on their own cycles. A field-wide picture of entry routes would need to count them.</li>
-<li><b>Small numbers.</b> {n} vacancies is the whole population for these organizations, not a sample, but
-per-organization and per-function figures rest on a handful of roles and move a lot week to week.</li>
-<li><b>One reader.</b> The hand labels are one careful reading. Where you disagree, the evidence column
-shows exactly what the label rests on.</li>
-</ul>
-
-<h2>Corrections</h2>
-<p>This project publishes its mistakes. Every figure on the site is re-computed from the raw snapshots with the
-current rules, so older figures quoted elsewhere may differ.</p>
-<ul>
-<li><b>30 September 2026, method overhaul.</b>
-<ul>
-<li>Hand audit added. The old headline put the open share at about 5%, counting title keywords. Reading
-every posting gives {fmt_pct(ctx['p_open'])}, because most open roles say so in the body rather than the
-title.</li>
-<li>Markers now match whole words. Substring matching had read "International" as "intern", so
-"Director, US International Tax" counted as an early-career role in the Anthropic comparison.</li>
-<li>The experience floor now takes the largest stated requirement, not the smallest. "10+ years… 2+ years of
-people management" had read as a two-year floor.</li>
-<li>Lever postings are now stored in full. Before, only the opening paragraph was kept, leaving requirements
-unreadable for METR, Epoch AI, Apollo Research and FAR.AI.</li>
-<li>Hand capture dropped. Rows for the four organizations without a hiring feed were carried forward
-between captures, and closed GovAI roles, including the Research Scholar position the old headline counted as
-a way in, had stayed in the count for two months. Those organizations are now left out; with them, the
-hand-checked open share was 18.3%, without them {fmt_pct(ctx['p_open'])}.</li>
-<li>Seven organizations added (FAR.AI, LawZero, Kairos, AVERI, CAIS Action Fund, Haize Labs, Irregular),
-and each organization is now typed as nonprofit, government or company.</li>
-<li>Two-rung titles, bare "Manager" titles and "Associate" titles are handled as described above.</li>
-</ul></li>
-<li><b>26 July 2026.</b> The Center for AI Safety's move from Lever to Greenhouse was caught and fixed; "Fellow"
-was split into program fellowships (entry) and think-tank Research Fellow roles (not entry).</li>
-</ul>
 """
     write("methodology.html", page("Method · AI Safety Hiring Snapshot",
                                    "How the AI safety hiring data is collected, classified and checked.",
@@ -933,16 +707,12 @@ def coverage_page(latest, latest_date):
     n_in = sum(1 for o in grouped.values() if o["category"] != "frontier-lab")
     body = f"""
 <h1>Coverage</h1>
-<p class="lede">Every organization considered, where its hiring data comes from, and whether it is counted.
-The point of this page is that you can see exactly what is and is not in the numbers.</p>
 <h2>Included ({n_in}, plus one comparison)</h2>
-<p class="meta">Figures from the newest snapshot, {human_date(latest_date)}. Listings include standing
-applications; vacancies do not. "As of" is the date the data was last read.</p>
+<p class="meta">Read {human_date(latest_date)}. Listings include standing applications; vacancies don't.</p>
 <div class="tw"><table><thead><tr><th>Organization</th><th>Type</th><th>Source</th><th>Status</th>
 <th class="n">Vacancies</th><th class="n">Listings</th><th>As of</th></tr></thead><tbody>{rows}</tbody></table></div>
 <h2>Considered and left out</h2>
-<p>Checked for a readable public hiring feed on the date shown. Several are central to the field; their
-absence is the main limit on coverage.</p>
+<p class="meta">Not counted, for the reason given.</p>
 <div class="tw"><table><thead><tr><th>Organization</th><th>Why it is not included</th><th>Checked</th></tr></thead>
 <tbody>{ex_rows}</tbody></table></div>
 <p>Raw data: <a href="data/snapshot_{latest_date}.csv">snapshot_{latest_date}.csv</a> · every snapshot is in
